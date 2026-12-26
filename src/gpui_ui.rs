@@ -45,7 +45,37 @@ pub fn data_dir() -> PathBuf {
         .join("com.ohdmire.aria")
 }
 
+/// 持有常驻主应用实体,使其生命周期与窗口解耦(Linux 隐藏到托盘关闭窗口时不销毁 App)。
+struct MainApp(gpui::Entity<App>);
+
+impl gpui::Global for MainApp {}
+
 static WINDOW: Mutex<Option<gpui::WindowHandle<App>>> = Mutex::new(None);
+#[cfg(not(windows))]
+static HIDING_WINDOWS: Mutex<Option<HashSet<gpui::WindowId>>> = Mutex::new(None);
+#[cfg(not(windows))]
+static WINDOW_OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(windows))]
+fn mark_window_hiding(id: gpui::WindowId) {
+    if let Ok(mut guard) = HIDING_WINDOWS.lock() {
+        guard.get_or_insert_with(HashSet::new).insert(id);
+    }
+}
+
+#[cfg(not(windows))]
+fn consume_hiding_window(set: &mut HashSet<gpui::WindowId>, id: gpui::WindowId) -> bool {
+    set.remove(&id)
+}
+
+#[cfg(not(windows))]
+fn take_window_hiding(id: gpui::WindowId) -> bool {
+    HIDING_WINDOWS
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|set| consume_hiding_window(set, id)))
+        .unwrap_or(false)
+}
 
 /// 主窗口的 Win32 句柄:给原生文件对话框当 owner。没有 owner 时 Windows 上
 /// 对话框可能弹在主窗口后面,看起来像"点了没反应"。
@@ -106,15 +136,27 @@ fn on_should_close(window: &mut gpui::Window, cx: &mut gpui::App, view: &gpui::E
         {
             crate::win::block_ask();
             crate::win::hide_window(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
+            let _ = view.update(cx, |this, cx| {
+                this.prepare_for_tray_hide();
+                cx.notify();
+            });
+            return false;
         }
         #[cfg(not(windows))]
-        window.minimize_window();
-        let _ = view.update(cx, |this, cx| {
-            this.close_ask = false;
-            this.release_ui_caches();
-            cx.notify();
-        });
-        return false;
+        {
+            let wid = window.window_handle().window_id();
+            mark_window_hiding(wid);
+            if let Ok(mut slot) = WINDOW.lock() {
+                if slot.as_ref().is_some_and(|h| h.window_id() == wid) {
+                    *slot = None;
+                }
+            }
+            let _ = view.update(cx, |this, _| {
+                this.prepare_for_tray_hide();
+                this.persist();
+            });
+            return true;
+        }
     }
     if CLOSE_TO_MIN.load(std::sync::atomic::Ordering::Relaxed) {
         #[cfg(windows)]
@@ -327,6 +369,7 @@ enum Field {
     StableDir,
     Ffmpeg,
     Ffprobe,
+    TorusDir,
     Skin,
     /// 全局快捷键的三条组合键文本(Windows `RegisterHotKey`;其它平台只保存不注册)。
     HotkeyPrev,
@@ -687,6 +730,7 @@ enum DropKind {
     AudioDevice,
     Upscale,
     UpscaleQuality,
+    VideoHwaccel,
     QuickMods,
     Fps,
     Diff,
@@ -1014,18 +1058,37 @@ fn drag_edge_scroll_delta(pointer_y: f32, list_top: f32, view_h: f32, dt: f32) -
     0.0
 }
 
-/// mods 位切换:同组互斥(HR↔EZ;DT/HT/NC 三选一),再点同一位取消。
-/// 位值与 osu! legacy 一致:HD=8, HR=16, EZ=2, DT=64, HT=256, NC=512, FL=1024。
+const MOD_CHOICES: [(&str, u32); 10] = [
+    ("HD", crate::settings::VisualMods::MOD_HD),
+    ("TC", crate::settings::VisualMods::MOD_TC),
+    ("HR", 16),
+    ("EZ", 2),
+    ("DT", 64),
+    ("HT", 256),
+    ("NC", 512),
+    ("FL", crate::settings::VisualMods::MOD_FL),
+    ("BL", crate::settings::VisualMods::MOD_BL),
+    ("NS", crate::settings::VisualMods::MOD_NS),
+];
+
+/// mods 位切换:同组互斥(HR↔EZ;DT/HT/NC 三选一;HD↔TC;FL↔BL),再点同一位取消。
+/// legacy 位值与 osu! 一致:HD=8, HR=16, EZ=2, DT=64, HT=256, NC=512, FL=1024;
+/// lazer 纯视觉扩展位:TC=1<<25, BL=1<<26, NS=1<<27。
 fn toggle_mod(bits: u32, bit: u32) -> u32 {
+    use crate::settings::VisualMods;
     if bits & bit != 0 {
         return bits & !bit;
     }
     let exclusive: u32 = match bit {
-        16 => 2,         // HR 关 EZ
-        2 => 16,         // EZ 关 HR
-        64 => 256 | 512, // DT 关 HT/NC
-        256 => 64 | 512, // HT 关 DT/NC
-        512 => 64 | 256, // NC 关 DT/HT
+        16 => 2,                                  // HR 关 EZ
+        2 => 16,                                  // EZ 关 HR
+        64 => 256 | 512,                          // DT 关 HT/NC
+        256 => 64 | 512,                          // HT 关 DT/NC
+        512 => 64 | 256,                          // NC 关 DT/HT
+        VisualMods::MOD_HD => VisualMods::MOD_TC, // HD 关 TC
+        VisualMods::MOD_TC => VisualMods::MOD_HD, // TC 关 HD
+        VisualMods::MOD_FL => VisualMods::MOD_BL, // FL 关 BL
+        VisualMods::MOD_BL => VisualMods::MOD_FL, // BL 关 FL
         _ => 0,
     };
     (bits & !exclusive) | bit
@@ -1247,9 +1310,15 @@ struct App {
     /// 自动检测到的路径(注册表 / storage.ini / PATH),只在变化时重新采集。
     probe_lazer_root: Option<std::path::PathBuf>,
     probe_stable_root: Option<std::path::PathBuf>,
+    probe_lazer_ok: bool,
+    probe_stable_ok: bool,
     probe_realm: Option<std::path::PathBuf>,
     probe_ffmpeg: Option<std::path::PathBuf>,
     probe_ffprobe: Option<std::path::PathBuf>,
+    #[cfg(target_os = "linux")]
+    kde_restored_manually: bool,
+    probe_torus_ok: bool,
+    probe_torus_err: Option<String>,
 }
 
 /// 播放条上的传输图标:纯路径绘制,不依赖字体字形,也不是 emoji。
@@ -1433,6 +1502,7 @@ impl App {
             Field::StableDir,
             Field::Ffmpeg,
             Field::Ffprobe,
+            Field::TorusDir,
             Field::Skin,
             // 快捷键的三行也要有焦点句柄,否则点进去收不到按键(录不进去)
             Field::HotkeyPrev,
@@ -1532,6 +1602,8 @@ impl App {
             awaiting_start: false,
             load_seq_seen: 0,
             close_remember: false,
+            #[cfg(target_os = "linux")]
+            kde_restored_manually: false,
 
             menu_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.0)),
             menu_scroll: gpui::ScrollHandle::new(),
@@ -1568,9 +1640,13 @@ impl App {
             sb_sticky: std::cell::Cell::new(None),
             probe_lazer_root: None,
             probe_stable_root: None,
+            probe_lazer_ok: false,
+            probe_stable_ok: false,
             probe_realm: None,
             probe_ffmpeg: None,
             probe_ffprobe: None,
+            probe_torus_ok: true,
+            probe_torus_err: None,
         };
         app.refresh_probes();
         sync_close_mode(&app.settings);
@@ -1629,7 +1705,7 @@ impl App {
         let slot = self.lib_loading.clone();
         std::thread::spawn(move || {
             let _ = crate::lazer::set_custom_data_dir(lazer_dir.as_deref().map(Path::new));
-            crate::stable::set_custom_stable_dir(stable_dir.as_deref().map(Path::new));
+            let _ = crate::stable::set_custom_stable_dir(stable_dir.as_deref().map(Path::new));
             let lib = if source == "stable" {
                 crate::stable::stable_root().map(|root| crate::stable::library(&root))
             } else {
@@ -2044,8 +2120,11 @@ impl App {
             "mods": mods,
             "skin": skin,
             "force_colours": self.settings.force_skin_colours,
-            "hidden": self.settings.hidden,
-            "flashlight": self.settings.flashlight,
+            "hidden": self.settings.visual_mods.hidden,
+            "traceable": self.settings.visual_mods.traceable,
+            "flashlight": self.settings.visual_mods.flashlight,
+            "blinds": self.settings.visual_mods.blinds,
+            "no_scope": self.settings.visual_mods.no_scope,
             "fail": self.settings.fail,
             "loop_playback": self.settings.play_mode == crate::playlist::PlayMode::SingleLoop,
             "beatmap_hitsounds": eff.beatmap_hitsounds,
@@ -2056,6 +2135,13 @@ impl App {
         });
         let sent = child.send_raw(&cmd.to_string()).is_ok();
         if sent {
+            #[cfg(target_os = "linux")]
+            if self.kde_restored_manually
+                && crate::kde::wants_wallpaper(&self.settings.render_mode, self.settings.debug_window)
+            {
+                self.kde_restored_manually = false;
+                crate::kde::sync_wallpaper_async(true);
+            }
             self.playing = true;
             self.playing_track = Some((
                 set_id.to_string(),
@@ -2459,6 +2545,7 @@ impl App {
         self.star_max = self.settings.star_max.unwrap_or(0.0);
         self.star_draft = (0.0, 0.0);
         self.sb_only = self.settings.sb_only;
+        self.refresh_torus_probe();
         self.open_menu = None;
         self.close_remember = false;
         self.reset_confirm = false;
@@ -2472,7 +2559,16 @@ impl App {
         self.apply_filter();
         // 能热更新的参数立刻生效
         self.send_live_settings();
+        #[cfg(target_os = "linux")]
+        self.sync_kde_wallpaper();
         self.toast(crate::t!("toast.defaults_restored"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_kde_wallpaper(&mut self) {
+        let want = crate::kde::wants_wallpaper(&self.settings.render_mode, self.settings.debug_window);
+        self.kde_restored_manually = !want;
+        crate::kde::sync_wallpaper_async(want);
     }
 
     /// 子进程刚(重)启动时,把保存的会话参数一次性下发。
@@ -2513,6 +2609,7 @@ impl App {
             ffmpeg,
             ffprobe,
             torus_dir,
+            video_hwaccel,
             log_on,
             fps,
             start_from_preview,
@@ -2549,12 +2646,21 @@ impl App {
                 s.ffmpeg.clone(),
                 s.ffprobe.clone(),
                 s.torus_dir.clone(),
+                s.video_hwaccel.clone(),
                 s.log_enabled,
                 s.fps,
                 s.start_from_preview,
             )
         };
         let cmds = [
+            json!({
+                "cmd": "set_visual_mods",
+                "hidden": self.settings.visual_mods.hidden,
+                "traceable": self.settings.visual_mods.traceable,
+                "flashlight": self.settings.visual_mods.flashlight,
+                "blinds": self.settings.visual_mods.blinds,
+                "no_scope": self.settings.visual_mods.no_scope,
+            }),
             json!({"cmd": "set_volume", "v": volume}),
             json!({"cmd": "set_hits_volume", "v": hits_volume}),
             json!({"cmd": "set_hud", "on": hud}),
@@ -2584,6 +2690,7 @@ impl App {
             json!({"cmd": "set_fade", "on": fade}),
             json!({"cmd": "set_ffmpeg_bins", "ffmpeg": ffmpeg, "ffprobe": ffprobe}),
             json!({"cmd": "set_torus_dir", "dir": torus_dir}),
+            json!({"cmd": "set_video_hwaccel", "mode": video_hwaccel}),
             json!({"cmd": "set_log", "on": log_on}),
             // 帧率必须在起播前下发:子进程默认 0(跟随刷新率)
             json!({"cmd": "set_fps", "fps": fps}),
@@ -2606,8 +2713,14 @@ impl App {
             json!({"cmd": "set_bg_opacity", "v": s.bg_opacity}),
             json!({"cmd": "set_snaking_in", "on": s.snaking_in}),
             json!({"cmd": "set_snaking_out", "on": s.snaking_out}),
-            json!({"cmd": "set_hidden", "on": s.hidden}),
-            json!({"cmd": "set_flashlight", "on": s.flashlight}),
+            json!({
+                "cmd": "set_visual_mods",
+                "hidden": s.visual_mods.hidden,
+                "traceable": s.visual_mods.traceable,
+                "flashlight": s.visual_mods.flashlight,
+                "blinds": s.visual_mods.blinds,
+                "no_scope": s.visual_mods.no_scope,
+            }),
             json!({"cmd": "set_hud", "on": s.hud}),
             json!({"cmd": "set_pp", "on": s.pp}),
             json!({"cmd": "set_bpm", "on": s.bpm}),
@@ -2627,6 +2740,8 @@ impl App {
             json!({"cmd": "set_cursor_ripples", "on": s.cursor_ripples}),
             json!({"cmd": "set_cursor_size", "x": s.cursor_size}),
             json!({"cmd": "set_video", "on": s.storyboard}),
+            json!({"cmd": "set_video_hwaccel", "mode": s.video_hwaccel}),
+            json!({"cmd": "set_torus_dir", "dir": s.torus_dir}),
             json!({"cmd": "set_beatmap_hitsounds", "on": s.beatmap_hitsounds}),
             json!({"cmd": "set_fail", "on": s.fail}),
             json!({"cmd": "set_upscale", "mode": s.upscale, "quality": s.upscale_quality}),
@@ -2642,6 +2757,24 @@ impl App {
             self.send(c);
         }
         self.send_monitor();
+    }
+
+    fn send_visual_mods(&mut self) {
+        let v = self.settings.visual_mods;
+        self.send(json!({
+            "cmd": "set_visual_mods",
+            "hidden": v.hidden,
+            "traceable": v.traceable,
+            "flashlight": v.flashlight,
+            "blinds": v.blinds,
+            "no_scope": v.no_scope,
+        }));
+    }
+
+    fn toggle_visual_mod(&mut self, kind: crate::settings::VisualModKind) {
+        self.settings.visual_mods = self.settings.visual_mods.toggle(kind);
+        self.send_visual_mods();
+        self.persist();
     }
 
     fn save_queue(&mut self) {
@@ -3182,14 +3315,6 @@ impl App {
                 crate::logging::set_enabled(self.settings.log_enabled);
                 self.send(json!({"cmd": "set_log", "on": self.settings.log_enabled}));
             }
-            "hidden" => {
-                self.settings.hidden = !self.settings.hidden;
-                self.send(json!({"cmd": "set_hidden", "on": self.settings.hidden}));
-            }
-            "flashlight" => {
-                self.settings.flashlight = !self.settings.flashlight;
-                self.send(json!({"cmd": "set_flashlight", "on": self.settings.flashlight}));
-            }
             "fail" => {
                 self.settings.fail = !self.settings.fail;
                 self.send(json!({"cmd": "set_fail", "on": self.settings.fail}));
@@ -3202,23 +3327,7 @@ impl App {
                 self.settings.debug_window = !self.settings.debug_window;
                 self.send(json!({"cmd": "set_debug_window", "on": self.settings.debug_window}));
                 #[cfg(target_os = "linux")]
-                {
-                    let on = self.settings.debug_window;
-                    std::thread::spawn(move || {
-                        if on {
-                            if let Err(e) = crate::kde::restore_wallpaper() {
-                                log::warn!("[kde] 还原桌面壁纸失败: {e}");
-                            }
-                        } else {
-                            if let Err(e) = crate::kde::install_plugin() {
-                                log::warn!("[kde] 安装壁纸插件失败: {e}");
-                            }
-                            if let Err(e) = crate::kde::enable_wallpaper() {
-                                log::warn!("[kde] 启用壁纸插件失败: {e}");
-                            }
-                        }
-                    });
-                }
+                self.sync_kde_wallpaper();
             }
             "hotkeys_enabled" => {
                 self.settings.hotkeys_enabled = !self.settings.hotkeys_enabled;
@@ -3248,8 +3357,11 @@ impl App {
                 };
             }
             "render_mode" => {
-                // 与设置页下拉同序(Always → AutoPause → FsPause → FsSleep → Off)
-                let order = ["always", "autopause", "fs_pause", "fs_sleep", "off"];
+                // 与设置页下拉同序(Windows: 五项;非 Windows 仅 Always / Off)
+                #[cfg(windows)]
+                let order: &[&str] = &["always", "autopause", "fs_pause", "fs_sleep", "off"];
+                #[cfg(not(windows))]
+                let order: &[&str] = &["always", "off"];
                 let i = order.iter().position(|v| *v == self.settings.render_mode).unwrap_or(0);
                 self.settings.render_mode = order[(i + 1) % order.len()].to_string();
                 self.send(json!({"cmd": "set_render_mode", "mode": self.settings.render_mode}));
@@ -3317,7 +3429,20 @@ impl App {
                 };
             }
             "quick_mods" => {
-                const MODS: [u32; 8] = [0, 8, 16, 2, 64, 256, 512, 1024];
+                use crate::settings::VisualMods;
+                const MODS: [u32; 11] = [
+                    0,
+                    VisualMods::MOD_HD,
+                    VisualMods::MOD_TC,
+                    16,
+                    2,
+                    64,
+                    256,
+                    512,
+                    VisualMods::MOD_FL,
+                    VisualMods::MOD_BL,
+                    VisualMods::MOD_NS,
+                ];
                 let i = MODS.iter().position(|v| *v == self.settings.quick_mods).unwrap_or(0);
                 self.settings.quick_mods = MODS[(i + 1) % MODS.len()];
             }
@@ -3626,6 +3751,7 @@ impl App {
             Field::StableDir => self.settings.stable_dir.clone().unwrap_or_default(),
             Field::Ffmpeg => self.settings.ffmpeg.clone().unwrap_or_default(),
             Field::Ffprobe => self.settings.ffprobe.clone().unwrap_or_default(),
+            Field::TorusDir => self.settings.torus_dir.clone().unwrap_or_default(),
             Field::Skin => self.settings.skin.clone().unwrap_or_default(),
             Field::HotkeyPrev => self.settings.hotkey_prev.clone().unwrap_or_default(),
             Field::HotkeyToggle => self.settings.hotkey_toggle.clone().unwrap_or_default(),
@@ -3832,6 +3958,14 @@ impl App {
             Field::Ffprobe => {
                 self.settings.ffprobe = opt(text);
                 self.send(json!({"cmd": "set_ffmpeg_bins", "ffmpeg": self.settings.ffmpeg, "ffprobe": self.settings.ffprobe}));
+            }
+            Field::TorusDir => {
+                self.settings.torus_dir = opt(text);
+                self.refresh_torus_probe();
+                if let Some(err) = self.probe_torus_err.clone() {
+                    self.toast(crate::tf!("fmt.torus_invalid", err = err));
+                }
+                self.send(json!({"cmd": "set_torus_dir", "dir": self.settings.torus_dir}));
             }
             Field::Skin => self.settings.skin = opt(text),
             // 快捷键:三条文本一起重新注册(空 = 不绑定);规范化后的文本写回
@@ -4055,11 +4189,32 @@ impl App {
         }
     }
 
-    /// 收到托盘:藏窗口,任务栏不再留按钮。标题栏最小化不走这里。
-    /// 先让下一帧把询问框画掉并交出去,再藏。否则还原时会闪出藏起来前的那一帧。
-    fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+    /// 清理仅属于当前窗口实例的临时 UI 状态与封面缓存。
+    fn prepare_for_tray_hide(&mut self) {
         self.close_ask = false;
+        self.close_remember = false;
+        self.edit = None;
+        self.edit_ctx = None;
+        self.open_menu = None;
+        self.ctx = None;
+        self.ctx_multi = false;
+        self.cancel_queue_drag();
+        self.text_layouts.borrow_mut().clear();
         self.release_ui_caches();
+    }
+
+    fn quit_now(&mut self) {
+        self.prepare_exit(true);
+        #[cfg(target_os = "linux")]
+        let _ = crate::kde::restore_wallpaper();
+        std::process::exit(0);
+    }
+
+    /// 收到托盘:藏窗口,任务栏不再留按钮。标题栏最小化不走这里。
+    /// Windows 先让下一帧把询问框画掉并交出去再藏;Linux 直接销毁窗口(常驻 App 不断播),
+    /// 点托盘或再次启动时按需重建。
+    fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.prepare_for_tray_hide();
         #[cfg(windows)]
         {
             crate::win::block_ask();
@@ -4083,7 +4238,19 @@ impl App {
             }
         }
         #[cfg(not(windows))]
-        self.minimize_window(cx);
+        {
+            self.persist();
+            let handle = WINDOW.lock().ok().and_then(|mut g| g.take());
+            if let Some(handle) = handle {
+                let wid = handle.window_id();
+                mark_window_hiding(wid);
+                cx.defer(move |cx: &mut gpui::App| {
+                    if handle.update(cx, |_, window, _| window.remove_window()).is_err() {
+                        take_window_hiding(wid);
+                    }
+                });
+            }
+        }
     }
 
     /// 放掉界面上的解码封面。曲库索引留下,否则托盘切歌和再打开窗口都要重读 realm。
@@ -4098,11 +4265,32 @@ impl App {
     /// 延后一帧激活窗口:不能在 update 内部再 update 同一个 App(会 panic)。
     fn activate_window(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        crate::win::show_window(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
-        let handle = WINDOW.lock().ok().and_then(|g| *g);
-        if let Some(handle) = handle {
-            cx.defer(move |cx: &mut gpui::App| {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+        {
+            crate::win::show_window(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
+            let handle = WINDOW.lock().ok().and_then(|g| *g);
+            if let Some(handle) = handle {
+                cx.defer(move |cx: &mut gpui::App| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            cx.defer(|cx: &mut gpui::App| {
+                let existing = WINDOW.lock().ok().and_then(|g| *g);
+                if let Some(handle) = existing {
+                    if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                        return;
+                    }
+                    if let Ok(mut slot) = WINDOW.lock() {
+                        if slot.as_ref().is_some_and(|h| h.window_id() == handle.window_id()) {
+                            *slot = None;
+                        }
+                    }
+                }
+                if let Some(app) = cx.try_global::<MainApp>().map(|g| g.0.clone()) {
+                    open_main_window(cx, app, false);
+                }
             });
         }
     }
@@ -4204,6 +4392,14 @@ impl App {
                 Field::Ffprobe => {
                     self.settings.ffprobe = Some(text);
                     self.send(json!({"cmd": "set_ffmpeg_bins", "ffmpeg": self.settings.ffmpeg, "ffprobe": self.settings.ffprobe}));
+                }
+                Field::TorusDir => {
+                    self.settings.torus_dir = Some(text);
+                    self.refresh_torus_probe();
+                    if let Some(err) = self.probe_torus_err.clone() {
+                        self.toast(crate::tf!("fmt.torus_invalid", err = err));
+                    }
+                    self.send(json!({"cmd": "set_torus_dir", "dir": self.settings.torus_dir}));
                 }
                 _ => {}
             }
@@ -4539,8 +4735,11 @@ fn tri_value(key: &str) -> Option<bool> {
 }
 
 fn mods_label(bits: u32) -> String {
-    let names = [(8u32, "HD"), (16, "HR"), (2, "EZ"), (64, "DT"), (256, "HT"), (512, "NC"), (1024, "FL")];
-    let on: Vec<&str> = names.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect();
+    let on: Vec<&str> = MOD_CHOICES
+        .iter()
+        .filter(|(_, b)| bits & b != 0)
+        .map(|(n, _)| *n)
+        .collect();
     if on.is_empty() { crate::t!("label.none").to_string() } else { on.join("+") }
 }
 
@@ -5200,17 +5399,11 @@ impl Render for App {
                             .child("×")
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 if CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
-                                    #[cfg(windows)]
                                     this.hide_to_tray(cx);
-                                    #[cfg(not(windows))]
-                                    window.minimize_window();
                                 } else if CLOSE_TO_MIN.load(std::sync::atomic::Ordering::Relaxed) {
                                     window.minimize_window();
                                 } else if CLOSE_TO_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
-                                    #[cfg(target_os = "linux")]
-                                    let _ = crate::kde::restore_wallpaper();
-                                    this.prepare_exit(true);
-                                    std::process::exit(0);
+                                    this.quit_now();
                                 } else {
                                     this.close_ask = true;
                                     this.close_remember = false;
@@ -5675,6 +5868,10 @@ impl App {
                 self.settings.upscale_quality = value;
                 self.send(json!({"cmd": "set_upscale", "mode": self.settings.upscale, "quality": self.settings.upscale_quality}));
             }
+            DropKind::VideoHwaccel => {
+                self.settings.video_hwaccel = value;
+                self.send(json!({"cmd": "set_video_hwaccel", "mode": self.settings.video_hwaccel}));
+            }
             DropKind::Fps => {
                 self.settings.fps = value.parse().unwrap_or(0);
                 self.send(json!({"cmd": "set_fps", "fps": self.settings.fps}));
@@ -5702,6 +5899,8 @@ impl App {
                 self.settings.render_mode = value;
                 // 运行中切换也要立刻下发,否则子进程还按旧模式走(改了没反应)
                 self.send(json!({"cmd": "set_render_mode", "mode": self.settings.render_mode}));
+                #[cfg(target_os = "linux")]
+                self.sync_kde_wallpaper();
             }
             DropKind::Speed => {
                 self.settings.speed = value.parse().unwrap_or(1.0);
@@ -8290,20 +8489,26 @@ impl App {
                     ),
             )
             .child(section(crate::t!("section.display")))
-            .child(self.dropdown_row(
-                crate::t!("settings.render_mode"),
-                DropKind::RenderMode,
-                s.render_mode.clone(),
-                vec![
-                    // 与 Tauri 版 ui/index.html 的 #render-mode 同五项、同文案
+            .child({
+                let mut render_opts: Vec<(String, String)> = vec![
                     ("always".into(), crate::t!("settings.render_always").into()),
-                    ("autopause".into(), crate::t!("settings.render_autopause").into()),
-                    ("fs_pause".into(), crate::t!("settings.render_fs_pause").into()),
-                    ("fs_sleep".into(), crate::t!("settings.render_fs_sleep").into()),
-                    ("off".into(), crate::t!("settings.render_off").into()),
-                ],
-                cx,
-            ))
+                ];
+                #[cfg(windows)]
+                {
+                    // 全屏遮挡检测仅在 Windows 上可用
+                    render_opts.push(("autopause".into(), crate::t!("settings.render_autopause").into()));
+                    render_opts.push(("fs_pause".into(), crate::t!("settings.render_fs_pause").into()));
+                    render_opts.push(("fs_sleep".into(), crate::t!("settings.render_fs_sleep").into()));
+                }
+                render_opts.push(("off".into(), crate::t!("settings.render_off").into()));
+                self.dropdown_row(
+                    crate::t!("settings.render_mode"),
+                    DropKind::RenderMode,
+                    s.render_mode.clone(),
+                    render_opts,
+                    cx,
+                )
+            })
             // 帧率属于画面渲染,放在画面组靠前位置
             .child(self.dropdown_row(
                 crate::t!("settings.fps"),
@@ -8354,8 +8559,90 @@ impl App {
                 None
             })
             .child(self.toggle_row(crate::t!("settings.storyboard"), s.storyboard, "storyboard", cx))
-            .child(self.toggle_row("HD (Hidden)", s.hidden, "hidden", cx))
-            .child(self.toggle_row("FL (Flashlight)", s.flashlight, "flashlight", cx))
+            .child({
+                let mut hwaccel_opts: Vec<(String, String)> = vec![
+                    ("auto".into(), crate::t!("settings.hwaccel_auto").into()),
+                    ("off".into(), crate::t!("btn.close").into()),
+                ];
+                #[cfg(target_os = "linux")]
+                {
+                    hwaccel_opts.push(("vaapi".into(), "VAAPI".into()));
+                    hwaccel_opts.push(("cuda".into(), "CUDA".into()));
+                }
+                #[cfg(windows)]
+                {
+                    hwaccel_opts.push(("d3d11va".into(), "D3D11VA".into()));
+                    hwaccel_opts.push(("cuda".into(), "CUDA".into()));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    hwaccel_opts.push(("videotoolbox".into(), "VideoToolbox".into()));
+                }
+                if !hwaccel_opts.iter().any(|(k, _)| k == &s.video_hwaccel) {
+                    let label = match s.video_hwaccel.as_str() {
+                        "vaapi" => "VAAPI",
+                        "d3d11va" => "D3D11VA",
+                        "videotoolbox" => "VideoToolbox",
+                        "cuda" => "CUDA",
+                        other => other,
+                    };
+                    hwaccel_opts.push((s.video_hwaccel.clone(), label.into()));
+                }
+                self.dropdown_row(
+                    crate::t!("settings.video_hwaccel"),
+                    DropKind::VideoHwaccel,
+                    s.video_hwaccel.clone(),
+                    hwaccel_opts,
+                    cx,
+                )
+            })
+            .child({
+                use crate::settings::VisualModKind;
+                let vm = s.visual_mods;
+                let chip = |label: &'static str, kind: VisualModKind, cx: &mut Context<Self>| {
+                    let on = vm.is_on(kind);
+                    div()
+                        .id(gpui::ElementId::Name(format!("vm-{label}").into()))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgb(pal().ctl_hover)))
+                        .bg(if on { rgb(pal().accent) } else { rgb(pal().ctl) })
+                        .text_color(if on { rgb(0xffffff) } else { rgb(pal().text) })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.toggle_visual_mod(kind);
+                            cx.notify();
+                        }))
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .px_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(pal().line2))
+                    .text_sm()
+                    .child(crate::t!("settings.visual_mods"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_2()
+                            .child(chip("HD", VisualModKind::Hidden, cx))
+                            .child(chip("TC", VisualModKind::Traceable, cx))
+                            .child(chip("FL", VisualModKind::Flashlight, cx))
+                            .child(chip("BL", VisualModKind::Blinds, cx))
+                            .child(chip("NS", VisualModKind::NoScope, cx)),
+                    )
+            })
             .child(self.toggle_row(crate::t!("settings.hide_gameplay"), s.gameplay_hidden, "gameplay_hidden", cx))
             .child(self.toggle_row(crate::t!("settings.break_lighten"), s.break_lighten, "break_lighten", cx))
             .child(self.toggle_row(crate::t!("settings.reduce_anim"), s.reduce_anim, "reduce_anim", cx))
@@ -8549,10 +8836,7 @@ impl App {
                         this.reset_confirm = true;
                     }))
                     .child(self.danger_btn(crate::t!("action.quit_app"), cx, |this, _| {
-                        #[cfg(target_os = "linux")]
-                        let _ = crate::kde::restore_wallpaper();
-                        this.prepare_exit(true);
-                        std::process::exit(0);
+                        this.quit_now();
                     })),
 
             )
@@ -8625,6 +8909,7 @@ impl App {
         let start = match field {
             Field::LazerDir => self.settings.lazer_dir.clone(),
             Field::StableDir => self.settings.stable_dir.clone(),
+            Field::TorusDir => self.settings.torus_dir.clone(),
             _ => None,
         }
         .map(PathBuf::from)
@@ -8685,18 +8970,68 @@ impl App {
     /// **可能变化时**采集(启动、改路径、换曲库源、刷新曲库、切到设置页),
     /// 而不是逐帧做,也不靠 TTL 过期。
     fn refresh_probes(&mut self) {
+        let lazer_custom = self
+            .settings
+            .lazer_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let stable_custom = self
+            .settings
+            .stable_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lazer_custom_ok = crate::lazer::set_custom_data_dir(lazer_custom.map(Path::new)).is_ok();
+        let stable_custom_ok =
+            crate::stable::set_custom_stable_dir(stable_custom.map(Path::new)).is_ok();
         self.probe_lazer_root = crate::lazer::data_root();
         self.probe_stable_root = crate::stable::stable_root();
         self.probe_realm = crate::lazer::realm_path();
+        self.probe_lazer_ok = if lazer_custom.is_some() {
+            lazer_custom_ok
+        } else {
+            self.probe_lazer_root.is_some()
+        };
+        self.probe_stable_ok = if stable_custom.is_some() {
+            stable_custom_ok
+        } else {
+            self.probe_stable_root.is_some()
+        };
         self.probe_ffmpeg = Self::which_in_path("ffmpeg");
         self.probe_ffprobe = Self::which_in_path("ffprobe");
+        self.refresh_torus_probe();
+    }
+
+    fn refresh_torus_probe(&mut self) {
+        match self
+            .settings
+            .torus_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => {
+                self.probe_torus_ok = true;
+                self.probe_torus_err = None;
+            }
+            Some(dir) => match osu_replay_render::FontOverrides::from_dir(Path::new(dir)) {
+                Ok(_) => {
+                    self.probe_torus_ok = true;
+                    self.probe_torus_err = None;
+                }
+                Err(e) => {
+                    self.probe_torus_ok = false;
+                    self.probe_torus_err = Some(e);
+                }
+            },
+        }
     }
 
     fn path_ok(&self, field: Field, v: &Option<String>) -> bool {
         match field {
-            Field::LazerDir | Field::StableDir => {
-                v.as_ref().map(|p| Path::new(p).is_dir()).unwrap_or(true)
-            }
+            Field::LazerDir => self.probe_lazer_ok,
+            Field::StableDir => self.probe_stable_ok,
             Field::Ffmpeg => v
                 .as_deref()
                 .map(|p| Path::new(p).is_file())
@@ -8705,6 +9040,7 @@ impl App {
                 .as_deref()
                 .map(|p| Path::new(p).is_file())
                 .unwrap_or_else(|| self.probe_ffprobe.is_some()),
+            Field::TorusDir => self.probe_torus_ok,
             _ => true,
         }
     }
@@ -8733,9 +9069,12 @@ impl App {
             self.toast(crate::t!("toast.wallpaper_restored"));
         }
         #[cfg(target_os = "linux")]
-        match crate::kde::restore_wallpaper() {
-            Ok(()) => self.toast(crate::t!("toast.wallpaper_restored")),
-            Err(e) => self.toast(crate::tf!("fmt.restore_failed", err = e)),
+        {
+            self.kde_restored_manually = true;
+            match crate::kde::restore_wallpaper() {
+                Ok(()) => self.toast(crate::t!("toast.wallpaper_restored")),
+                Err(e) => self.toast(crate::tf!("fmt.restore_failed", err = e)),
+            }
         }
     }
 
@@ -9101,7 +9440,20 @@ impl App {
             _ => None,
         });
         let is_default = value.is_none();
-        let shown = effective.clone().unwrap_or_else(|| crate::t!("field.not_found").to_string());
+        let shown = effective.clone().unwrap_or_else(|| {
+            if field == Field::TorusDir {
+                crate::t!("settings.torus_builtin").to_string()
+            } else {
+                crate::t!("field.not_found").to_string()
+            }
+        });
+        let sub_hint: Option<(&'static str, u32)> = if field == Field::TorusDir && !ok {
+            Some((crate::t!("settings.torus_fallback"), 0xe06060))
+        } else if is_default && field != Field::TorusDir {
+            Some((crate::t!("field.auto_detect"), pal().dim))
+        } else {
+            None
+        };
         div()
             .flex()
             .flex_row()
@@ -9132,11 +9484,7 @@ impl App {
                             .text_color(if ok { rgb(pal().text) } else { rgb(0xe06060) })
                             .child(shown),
                     )
-                    .children(if is_default {
-                        Some(div().text_xs().text_color(rgb(pal().dim)).child(crate::t!("field.auto_detect")))
-                    } else {
-                        None
-                    }),
+                    .children(sub_hint.map(|(txt, col)| div().text_xs().text_color(rgb(col)).child(txt))),
             )
             // 四行按钮同标签、同调用点:必须带 field 当 key,否则只有第一行能点
             .child(self.small_btn_keyed(crate::t!("btn.browse"), format!("{field:?}"), None, cx, move |this, _| this.browse(field)))
@@ -9146,10 +9494,17 @@ impl App {
                     Field::StableDir => this.settings.stable_dir = None,
                     Field::Ffmpeg => this.settings.ffmpeg = None,
                     Field::Ffprobe => this.settings.ffprobe = None,
+                    Field::TorusDir => {
+                        this.settings.torus_dir = None;
+                        this.refresh_torus_probe();
+                    }
                     _ => {}
                 }
                 match field {
                     Field::LazerDir | Field::StableDir => this.spawn_library_load(),
+                    Field::TorusDir => {
+                        this.send(json!({"cmd": "set_torus_dir", "dir": serde_json::Value::Null}));
+                    }
                     _ => {
                         this.send(json!({"cmd": "set_ffmpeg_bins",
                             "ffmpeg": this.settings.ffmpeg,
@@ -9880,18 +10235,9 @@ impl App {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1()
-                            .children([
-                                ("HD", 8u32),
-                                ("HR", 16),
-                                ("EZ", 2),
-                                ("DT", 64),
-                                ("HT", 256),
-                                ("NC", 512),
-                                ("FL", 1024),
-                            ]
-                            .into_iter()
-                            .map(|(l, b)| chip(l, b, cx))),
+                            .children(MOD_CHOICES.into_iter().map(|(l, b)| chip(l, b, cx))),
                     )
                     .children(if show_diff {
                         let diff = dlg.batch_diff;
@@ -10223,14 +10569,9 @@ impl App {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .gap_2()
-                                    .child(chip("HD", 8, cx))
-                                    .child(chip("HR", 16, cx))
-                                    .child(chip("EZ", 2, cx))
-                                    .child(chip("DT", 64, cx))
-                                    .child(chip("HT", 256, cx))
-                                    .child(chip("NC", 512, cx))
-                                    .child(chip("FL", 1024, cx)),
+                                    .children(MOD_CHOICES.into_iter().map(|(l, b)| chip(l, b, cx))),
                             ),
                     )
                     .child(
@@ -10359,10 +10700,7 @@ impl App {
                                     this.settings.close_action = Some("exit".to_string());
                                     sync_close_mode(&this.settings);
                                 }
-                                #[cfg(target_os = "linux")]
-                                let _ = crate::kde::restore_wallpaper();
-                                this.prepare_exit(true);
-                                std::process::exit(0);
+                                this.quit_now();
                             })),
                     ),
             )
@@ -11458,6 +11796,117 @@ fn window_default_size(cx: &gpui::App) -> (f32, f32) {
     clamp_window_size(1180.0, 720.0, sw, sh)
 }
 
+fn build_main_window_options(
+    cx: &gpui::App,
+    saved_w: Option<f32>,
+    saved_h: Option<f32>,
+    start_hidden: bool,
+) -> WindowOptions {
+    let (screen_x, screen_y, screen_w, screen_h) = ui_screen_bounds(cx)
+        .map(|b| {
+            (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            )
+        })
+        .unwrap_or((0.0, 0.0, 1366.0, 768.0));
+    let (default_w, default_h) = clamp_window_size(1180.0, 720.0, screen_w, screen_h);
+    let (win_w, win_h) = clamp_window_size(
+        saved_w.unwrap_or(default_w),
+        saved_h.unwrap_or(default_h),
+        screen_w,
+        screen_h,
+    );
+    WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+            origin: gpui::point(
+                px(screen_x + ((screen_w - win_w) / 2.0).max(0.0)),
+                px(screen_y + ((screen_h - win_h) / 2.0).max(0.0)),
+            ),
+            size: gpui::size(px(win_w), px(win_h)),
+        })),
+        titlebar: None,
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        // 拖到多小都不至于把布局挤散(小屏幕上跟着初始尺寸一起收)
+        window_min_size: Some(gpui::size(px(win_w.min(860.0)), px(win_h.min(560.0)))),
+        // Wayland 托盘恢复窗口需要用 app_id 申请激活令牌。
+        app_id: Some("com.ohdmire.aria".into()),
+        show: !start_hidden,
+        focus: !start_hidden,
+        ..Default::default()
+    }
+}
+
+fn open_main_window(cx: &mut gpui::App, app: gpui::Entity<App>, start_hidden: bool) {
+    #[cfg(not(windows))]
+    if WINDOW_OPENING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let (saved_w, saved_h) = {
+        let s = &app.read(cx).settings;
+        (s.window_w, s.window_h)
+    };
+    let options = build_main_window_options(cx, saved_w, saved_h, start_hidden);
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let app_for_window = app.clone();
+        let opened = cx
+            .open_window(options, move |window, cx| {
+                // 记下主窗口 HWND:原生文件对话框拿它当 owner(否则可能弹在窗口后面)
+                #[cfg(windows)]
+                {
+                    if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(&*window) {
+                        if let raw_window_handle::RawWindowHandle::Win32(w32) = h.as_raw() {
+                            let raw = w32.hwnd.get();
+                            MAIN_HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
+                            crate::win::watch_ask(raw);
+                        }
+                    }
+                }
+                let view = app_for_window.clone();
+                let close_view = view.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    on_should_close(window, cx, &close_view)
+                });
+                view
+            })
+            .await;
+        match opened {
+            Ok(handle) => {
+                cx.update(|cx| {
+                    if let Ok(mut slot) = WINDOW.lock() {
+                        *slot = Some(handle);
+                    }
+                    if start_hidden {
+                        #[cfg(windows)]
+                        crate::win::block_ask();
+                    } else {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+            Err(e) => {
+                log::warn!("[ui] 创建主窗口失败: {e}");
+            }
+        }
+        #[cfg(not(windows))]
+        WINDOW_OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+    })
+    .detach();
+}
+
 pub fn run() {
     let _ = crate::logging::init();
     if !single_instance() {
@@ -11465,209 +11914,140 @@ pub fn run() {
     }
     // 开机自启的命令行带 --hidden:不弹出主窗口,只留托盘。
     let start_hidden = std::env::args().any(|a| a == "--hidden");
-    gpui_platform::application().run(move |cx: &mut gpui::App| {
-        // 主窗口按「普通窗口」打开(不是最大化),尺寸用上次记下的、没有就用
-        // 默认 1180×720,再按显示器留边收缩 —— 以前直接以最大化启动
-        // (gpui:Maximized → zoom()),用户既不能拖边框改大小,看着也像
-        // "窗口被锁死"。屏幕小 / 高分屏同样不会被撑到屏幕外。
-        let saved = crate::settings::load_from(&data_dir());
-        let (screen_x, screen_y, screen_w, screen_h) = ui_screen_bounds(cx)
-            .map(|b| {
-                (
-                    f32::from(b.origin.x),
-                    f32::from(b.origin.y),
-                    f32::from(b.size.width),
-                    f32::from(b.size.height),
-                )
-            })
-            .unwrap_or((0.0, 0.0, 1366.0, 768.0));
-        let (default_w, default_h) = clamp_window_size(1180.0, 720.0, screen_w, screen_h);
-        let (win_w, win_h) = clamp_window_size(
-            saved.window_w.unwrap_or(default_w),
-            saved.window_h.unwrap_or(default_h),
-            screen_w,
-            screen_h,
-        );
-        let options = WindowOptions {
-            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
-                origin: gpui::point(
-                    px(screen_x + ((screen_w - win_w) / 2.0).max(0.0)),
-                    px(screen_y + ((screen_h - win_h) / 2.0).max(0.0)),
-                ),
-                size: gpui::size(px(win_w), px(win_h)),
-            })),
-            titlebar: None,
-            window_decorations: Some(gpui::WindowDecorations::Client),
-            // 拖到多小都不至于把布局挤散(小屏幕上跟着初始尺寸一起收)
-            window_min_size: Some(gpui::size(
-                px(win_w.min(860.0)),
-                px(win_h.min(560.0)),
-            )),
-            // Wayland 托盘恢复窗口需要用 app_id 申请激活令牌。
-            app_id: Some("com.ohdmire.aria".into()),
-            show: !start_hidden,
-            focus: !start_hidden,
-            ..Default::default()
-        };
-        // KDE 壁纸插件:装包 + 切到 Aria(退出/关窗时还原)。
-        // 调试窗口模式画面在独立窗口里,不占用桌面壁纸。
-        #[cfg(target_os = "linux")]
-        {
-            if saved.debug_window {
-                if let Err(e) = crate::kde::restore_wallpaper() {
-                    log::warn!("[kde] 还原桌面壁纸失败: {e}");
-                }
-            } else {
-                if let Err(e) = crate::kde::install_plugin() {
-                    log::warn!("[kde] 安装壁纸插件失败: {e}");
-                }
-                if !crate::kde::plugin_installed() {
-                    log::warn!("[kde] 壁纸插件未安装,壁纸不会显示(libariaplugin.so 缺失?)");
-                } else if let Err(e) = crate::kde::enable_wallpaper() {
-                    log::warn!("[kde] 切换壁纸失败: {e}");
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx: &mut gpui::App| {
+            // 常驻主应用实体:生命周期与窗口解耦,Linux 隐藏到托盘关闭窗口时继续播放与响应托盘。
+            let app = cx.new(App::new);
+            cx.set_global(MainApp(app.clone()));
+
+            // KDE 壁纸插件:装包 + 切到 Aria(退出/关窗时还原)。
+            // 调试窗口模式或播放器模式不占用桌面壁纸。
+            #[cfg(target_os = "linux")]
+            {
+                let (render_mode, debug_window) = {
+                    let s = &app.read(cx).settings;
+                    (s.render_mode.clone(), s.debug_window)
+                };
+                crate::kde::sync_wallpaper(crate::kde::wants_wallpaper(
+                    &render_mode,
+                    debug_window,
+                ));
+            }
+            // 被 kill(SIGTERM/SIGINT)时也要还原壁纸,否则桌面停在最后一帧。
+            #[cfg(target_os = "linux")]
+            {
+                let signals = signal_hook::iterator::Signals::new([
+                    signal_hook::consts::SIGTERM,
+                    signal_hook::consts::SIGINT,
+                ])
+                .ok();
+                if let Some(mut signals) = signals {
+                    std::thread::spawn(move || {
+                        for _ in signals.forever() {
+                            let _ = crate::kde::restore_wallpaper();
+                            std::process::exit(0);
+                        }
+                    });
                 }
             }
-        }
-        // 被 kill(SIGTERM/SIGINT)时也要还原壁纸,否则桌面停在最后一帧。
-        #[cfg(target_os = "linux")]
-        {
-            let signals = signal_hook::iterator::Signals::new([
-                signal_hook::consts::SIGTERM,
-                signal_hook::consts::SIGINT,
-            ])
-            .ok();
-            if let Some(mut signals) = signals {
-                std::thread::spawn(move || {
-                    for _ in signals.forever() {
+            cx.on_window_closed(|cx, window_id| {
+                if let Ok(mut slot) = WINDOW.lock() {
+                    if slot.as_ref().is_some_and(|h| h.window_id() == window_id) {
+                        *slot = None;
+                    }
+                }
+                #[cfg(not(windows))]
+                if take_window_hiding(window_id) {
+                    return;
+                }
+                if let Some(app) = cx.try_global::<MainApp>().map(|g| g.0.clone()) {
+                    let _ = app.update(cx, |this, _| this.prepare_exit(true));
+                }
+                #[cfg(target_os = "linux")]
+                let _ = crate::kde::restore_wallpaper();
+                cx.quit();
+            })
+            .detach();
+
+            // 托盘:gpui-tray 的菜单项直接分发 gpui Action,这里把动作接到常驻 App 上。
+            let weak = app.downgrade();
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::ShowWindow, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.activate_window(cx);
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::PrevTrack, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.step(-1);
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::TogglePlay, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.toggle_pause();
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let w = weak.clone();
+                cx.on_action(move |_: &crate::tray::NextTrack, cx: &mut gpui::App| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.step(1);
+                        cx.notify();
+                    });
+                });
+            }
+            {
+                let quit_view = weak.clone();
+                cx.on_action(move |_: &crate::tray::QuitApp, cx: &mut gpui::App| {
+                    if quit_view.update(cx, |this, _| this.quit_now()).is_err() {
+                        #[cfg(target_os = "linux")]
                         let _ = crate::kde::restore_wallpaper();
                         std::process::exit(0);
                     }
                 });
             }
-        }
-        cx.on_window_closed(|cx, _| {
-            #[cfg(target_os = "linux")]
-            let _ = crate::kde::restore_wallpaper();
-            cx.quit();
-        })
-        .detach();
-        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            let view_slot: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<App>>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(None));
-            let view_slot_inner = view_slot.clone();
-            if let Ok(handle) = cx
-                .open_window(options, move |window, cx| {
-                    // 记下主窗口 HWND:原生文件对话框拿它当 owner(否则可能弹在窗口后面)
-                    #[cfg(windows)]
-                    {
-                        if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(&*window) {
-                            if let raw_window_handle::RawWindowHandle::Win32(w32) = h.as_raw() {
-                                let raw = w32.hwnd.get();
-                                MAIN_HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
-                                crate::win::watch_ask(raw);
-                            }
-                        }
-                    }
-                    let view = cx.new(App::new);
-                    let close_view = view.clone();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        on_should_close(window, cx, &close_view)
-                    });
-                    *view_slot_inner.borrow_mut() = Some(view.clone());
-                    view
-                })
-                .await
-            {
-                cx.update(|cx| {
-                    if start_hidden {
-                        // Windows:窗口创建时就不显示。Linux:最小化,和「最小化到托盘」同一行为。
-                        #[cfg(windows)]
-                        crate::win::block_ask();
-                        #[cfg(not(windows))]
-                        let _ = handle.update(cx, |_, window, _| window.minimize_window());
-                    } else {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    }
-                    *WINDOW.lock().unwrap() = Some(handle);
-                });
+            crate::tray::init(cx);
+
+            // 主窗口按「普通窗口」打开(不是最大化);Linux --hidden 下完全不创建窗口,只留托盘。
+            #[cfg(windows)]
+            open_main_window(cx, app.clone(), start_hidden);
+            #[cfg(not(windows))]
+            if !start_hidden {
+                open_main_window(cx, app.clone(), false);
             }
-            // 兜底轮询:窗口最小化/被遮挡时 gpui 不再出帧,render 里的 poll 也就不会跑,
+
+            // 兜底轮询:无窗口或窗口最小化/被遮挡时 gpui 不再出帧,render 里的 poll 也就不会跑,
             // 曲终自动切歌/进度/曲库结果都会停。这里只做"后台兜底 + 有变化才 notify",
             // 它不限制帧率(界面刷新是逐帧的,见 render 里的 request_animation_frame)。
-            // 托盘:gpui-tray 的菜单项直接分发 gpui Action,这里把动作接到 App 方法上。
-            let view = view_slot.borrow_mut().take();
-            let weak = cx.update(|cx| {
-                let Some(view) = view else {
-                    return None;
-                };
-                let weak = view.downgrade();
-                {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::ShowWindow, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.activate_window(cx);
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if weak
+                    .update(cx, |this, cx| {
+                        if this.poll(cx) {
                             cx.notify();
-                        });
-                    });
-                }
+                        }
+                    })
+                    .is_err()
                 {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::PrevTrack, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.step(-1);
-                            cx.notify();
-                        });
-                    });
+                    break;
                 }
-                {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::TogglePlay, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.toggle_pause();
-                            cx.notify();
-                        });
-                    });
-                }
-                {
-                    let w = weak.clone();
-                    cx.on_action(move |_: &crate::tray::NextTrack, cx: &mut gpui::App| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.step(1);
-                            cx.notify();
-                        });
-                    });
-                }
-                let quit_view = weak.clone();
-                cx.on_action(move |_: &crate::tray::QuitApp, cx: &mut gpui::App| {
-                    // 退出前把窗口尺寸/未提交端口等最后一次改动落盘，并释放 WE 服务与壁纸子进程
-                    let _ = quit_view.update(cx, |this, _| this.prepare_exit(true));
-                    #[cfg(target_os = "linux")]
-                    let _ = crate::kde::restore_wallpaper();
-                    std::process::exit(0);
-                });
-                crate::tray::init(cx);
-                Some(weak)
-            });
-            if let Some(weak) = weak {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    if weak
-                        .update(cx, |this, cx| {
-                            if this.poll(cx) {
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        })
-        .detach();
-    });
+            })
+            .detach();
+        });
 }
 
 #[cfg(test)]
@@ -11973,9 +12353,10 @@ mod mods_tests {
         assert!((after_dt - 30.8).abs() < 1e-6);
     }
 
-    /// 导入/快速选项的 mods 互斥:HR↔EZ、DT/HT/NC 三选一,再点取消。
+    /// 导入/快速选项的 mods 互斥:HR↔EZ、DT/HT/NC 三选一、HD↔TC、FL↔BL,再点取消。
     #[test]
     fn mods_toggle_enforces_exclusive_groups() {
+        use crate::settings::VisualMods;
         // HR 与 EZ 互斥
         assert_eq!(toggle_mod(2, 16), 16, "开 HR 关 EZ");
         assert_eq!(toggle_mod(16, 2), 2, "开 EZ 关 HR");
@@ -11983,6 +12364,17 @@ mod mods_tests {
         assert_eq!(toggle_mod(256, 64), 64, "开 DT 关 HT");
         assert_eq!(toggle_mod(64, 512), 512, "开 NC 关 DT");
         assert_eq!(toggle_mod(64 | 256, 512), 512, "开 NC 关 DT+HT");
+        // HD 与 TC 互斥
+        assert_eq!(toggle_mod(VisualMods::MOD_HD, VisualMods::MOD_TC), VisualMods::MOD_TC, "开 TC 关 HD");
+        assert_eq!(toggle_mod(VisualMods::MOD_TC, VisualMods::MOD_HD), VisualMods::MOD_HD, "开 HD 关 TC");
+        // FL 与 BL 互斥
+        assert_eq!(toggle_mod(VisualMods::MOD_FL, VisualMods::MOD_BL), VisualMods::MOD_BL, "开 BL 关 FL");
+        assert_eq!(toggle_mod(VisualMods::MOD_BL, VisualMods::MOD_FL), VisualMods::MOD_FL, "开 FL 关 BL");
+        // NS 与以上均可共存
+        assert_eq!(
+            toggle_mod(VisualMods::MOD_TC | VisualMods::MOD_BL, VisualMods::MOD_NS),
+            VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS
+        );
         // 再点同一位取消
         assert_eq!(toggle_mod(8, 8), 0);
         // 不同组不互相影响(HD/FL 可与 HR/DT/NC 共存)
@@ -11993,6 +12385,10 @@ mod mods_tests {
         assert_eq!(toggle_mod(8 | 512, 1024), 8 | 512 | 1024);
         assert_eq!(mods_label(1024), "FL");
         assert_eq!(mods_label(8 | 1024), "HD+FL");
+        assert_eq!(
+            mods_label(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS),
+            "TC+BL+NS"
+        );
     }
 
     #[test]
@@ -12057,5 +12453,22 @@ mod mods_tests {
         assert!(App::auto_commit_field(Field::NumSpeed));
         assert!(!App::auto_commit_field(Field::HotkeyPrev));
         assert!(!App::auto_commit_field(Field::Search));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn hiding_window_tracking_is_per_id_and_one_shot() {
+        let mut set = HashSet::new();
+        let w1 = gpui::WindowId::from(1u64);
+        let w2 = gpui::WindowId::from(2u64);
+        set.insert(w1);
+        assert!(!consume_hiding_window(&mut set, w2));
+        assert!(consume_hiding_window(&mut set, w1));
+        assert!(!consume_hiding_window(&mut set, w1));
+
+        mark_window_hiding(w1);
+        assert!(!take_window_hiding(w2));
+        assert!(take_window_hiding(w1));
+        assert!(!take_window_hiding(w1));
     }
 }

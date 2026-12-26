@@ -6,6 +6,146 @@ use serde::{Deserialize, Serialize};
 use crate::playlist::PlayMode;
 use std::collections::HashMap;
 
+/// 可在设置里全局强制开启的纯视觉 Mods（对应 `osu_replay_render::scene::SceneState`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualModKind {
+    Hidden,
+    Traceable,
+    Flashlight,
+    Blinds,
+    NoScope,
+}
+
+/// 全局强制开启的纯视觉 Mods 集合。
+///
+/// 冲突规则对齐 osu!lazer `IncompatibleMods`：
+/// - `hidden` (HD) ↔ `traceable` (TC)
+/// - `flashlight` (FL) ↔ `blinds` (BL)
+/// - `no_scope` (NS) 与以上均可共存。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualMods {
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub traceable: bool,
+    #[serde(default)]
+    pub flashlight: bool,
+    #[serde(default)]
+    pub blinds: bool,
+    #[serde(default)]
+    pub no_scope: bool,
+}
+
+impl VisualMods {
+    pub const MOD_HD: u32 = 1 << 3;
+    pub const MOD_FL: u32 = 1 << 10;
+    /// Aria 扩展位（osu!lazer 纯视觉 Mod，无 osu! legacy 位；`load_autoplay` 会按 legacy 掩码过滤）。
+    pub const MOD_TC: u32 = 1 << 25;
+    pub const MOD_BL: u32 = 1 << 26;
+    pub const MOD_NS: u32 = 1 << 27;
+
+    /// 规范化冲突组合（例如读取到异常存档时保证不会同时启用互斥项）。
+    pub fn normalize(mut self) -> Self {
+        if self.hidden && self.traceable {
+            self.traceable = false;
+        }
+        if self.flashlight && self.blinds {
+            self.blinds = false;
+        }
+        self
+    }
+
+    pub fn is_on(self, kind: VisualModKind) -> bool {
+        match kind {
+            VisualModKind::Hidden => self.hidden,
+            VisualModKind::Traceable => self.traceable,
+            VisualModKind::Flashlight => self.flashlight,
+            VisualModKind::Blinds => self.blinds,
+            VisualModKind::NoScope => self.no_scope,
+        }
+    }
+
+    /// 切换指定视觉 mod；开启时自动关闭其冲突项。
+    pub fn toggle(mut self, kind: VisualModKind) -> Self {
+        match kind {
+            VisualModKind::Hidden => {
+                self.hidden = !self.hidden;
+                if self.hidden {
+                    self.traceable = false;
+                }
+            }
+            VisualModKind::Traceable => {
+                self.traceable = !self.traceable;
+                if self.traceable {
+                    self.hidden = false;
+                }
+            }
+            VisualModKind::Flashlight => {
+                self.flashlight = !self.flashlight;
+                if self.flashlight {
+                    self.blinds = false;
+                }
+            }
+            VisualModKind::Blinds => {
+                self.blinds = !self.blinds;
+                if self.blinds {
+                    self.flashlight = false;
+                }
+            }
+            VisualModKind::NoScope => {
+                self.no_scope = !self.no_scope;
+            }
+        }
+        self.normalize()
+    }
+
+    /// 合并全局强制视觉 Mods 与曲目自身的 mod 位（HD / TC / FL / BL / NS）。
+    /// 全局强制开启的视觉 mod 优先于与其冲突的曲目 mod。
+    pub fn resolve_with_track(self, track_mods: u32) -> Self {
+        let forced = self.normalize();
+        let track_hd = track_mods & Self::MOD_HD != 0;
+        let track_tc = track_mods & Self::MOD_TC != 0 && !track_hd;
+        let track_fl = track_mods & Self::MOD_FL != 0;
+        let track_bl = track_mods & Self::MOD_BL != 0 && !track_fl;
+        let track_ns = track_mods & Self::MOD_NS != 0;
+        VisualMods {
+            hidden: forced.hidden || (track_hd && !forced.traceable),
+            traceable: forced.traceable || (track_tc && !forced.hidden),
+            flashlight: forced.flashlight || (track_fl && !forced.blinds),
+            blinds: forced.blinds || (track_bl && !forced.flashlight),
+            no_scope: forced.no_scope || track_ns,
+        }
+    }
+}
+
+/// 规范化 osu! legacy mod 位及 Aria 视觉扩展位，清除互斥组合：
+/// - `HR (1<<4)` 与 `EZ (1<<1)` 互斥（保留 HR）
+/// - `NC (1<<9)` / `DT (1<<6)` / `HT (1<<8)` 三选一（优先 NC，其次 DT）
+/// - `HD (1<<3)` 与 `TC (1<<25)` 互斥（保留 HD）
+/// - `FL (1<<10)` 与 `BL (1<<26)` 互斥（保留 FL）
+pub fn normalize_legacy_mods(mut bits: u32) -> u32 {
+    const EZ: u32 = 1 << 1;
+    const HR: u32 = 1 << 4;
+    const DT: u32 = 1 << 6;
+    const HT: u32 = 1 << 8;
+    const NC: u32 = 1 << 9;
+    if bits & HR != 0 {
+        bits &= !EZ;
+    }
+    if bits & NC != 0 {
+        bits &= !(DT | HT);
+    } else if bits & DT != 0 {
+        bits &= !HT;
+    }
+    if bits & VisualMods::MOD_HD != 0 {
+        bits &= !VisualMods::MOD_TC;
+    }
+    if bits & VisualMods::MOD_FL != 0 {
+        bits &= !VisualMods::MOD_BL;
+    }
+    bits
+}
+
 /// 单个谱面集(歌曲)的个性设置。None = 跟随全局;`enabled = false` 时整体
 /// 跟随全局(保留已填值,方便再次开启)。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -179,16 +319,17 @@ pub struct Settings {
     /// 背景亮度(0.0–1.0;谱面背景图与 storyboard 的混合基准)。
     #[serde(default = "default_bg_opacity")]
     pub bg_opacity: f32,
-    /// HD(Hidden)视觉:物件在命中前淡出。纯视觉,不改判定;加载期生效。
-    #[serde(default)]
-    pub hidden: bool,
-    /// FL(Flashlight)视觉:跟随光标的探照灯遮罩(纯视觉,实时生效)。
-    #[serde(default)]
-    pub flashlight: bool,
+    /// 全局强制开启的纯视觉 Mods（HD / TC / FL / BL / NS；平铺保留旧版 `hidden` / `flashlight` JSON 键）。
+    #[serde(flatten)]
+    pub visual_mods: VisualMods,
     /// storyboard 渲染开关(关 = 完全跳过解析与渲染,巨型 SB 可省数秒加载;
     /// 视频随之一并关闭——lazer ShowStoryboard 同款单开关)。
     #[serde(default = "default_on")]
     pub storyboard: bool,
+    /// storyboard 视频解码硬件加速(`auto` / `off` / `vaapi` / `d3d11va` / `videotoolbox` / `cuda`)。
+    /// 默认 `auto`：按平台自动选择，失败自动回退 CPU 解码。
+    #[serde(default = "default_video_hwaccel")]
+    pub video_hwaccel: String,
     /// 皮肤目录(lazer 已安装皮肤挂载 / stable Skins/ 下目录);None = 内置 Argon。
     #[serde(default)]
     pub skin: Option<String>,
@@ -376,6 +517,10 @@ fn default_on() -> bool {
     true
 }
 
+fn default_video_hwaccel() -> String {
+    "auto".into()
+}
+
 fn default_upscale() -> String {
     "off".into()
 }
@@ -456,9 +601,9 @@ impl Default for Settings {
             ffprobe: None,
             torus_dir: None,
             bg_opacity: default_bg_opacity(),
-            hidden: false,
-            flashlight: false,
+            visual_mods: VisualMods::default(),
             storyboard: default_on(),
+            video_hwaccel: default_video_hwaccel(),
             skin: None,
             force_skin_colours: false,
             upscale: default_upscale(),
@@ -559,8 +704,26 @@ pub fn load_from(dir: &std::path::Path) -> Settings {
             Settings::default()
         }
     };
-    if !matches!(s.render_mode.as_str(), "always" | "autopause" | "fs_pause" | "fs_sleep" | "off") {
+    #[cfg(windows)]
+    let render_mode_ok = matches!(
+        s.render_mode.as_str(),
+        "always" | "autopause" | "fs_pause" | "fs_sleep" | "off"
+    );
+    #[cfg(not(windows))]
+    let render_mode_ok = matches!(s.render_mode.as_str(), "always" | "off");
+    if !render_mode_ok {
         s.render_mode = default_render_mode();
+    }
+    if !matches!(
+        s.video_hwaccel.as_str(),
+        "auto" | "off" | "vaapi" | "d3d11va" | "videotoolbox" | "cuda"
+    ) {
+        s.video_hwaccel = default_video_hwaccel();
+    }
+    s.visual_mods = s.visual_mods.normalize();
+    s.quick_mods = normalize_legacy_mods(s.quick_mods);
+    for t in &mut s.playlist {
+        t.mods = normalize_legacy_mods(t.mods);
     }
     // 旧存档没有 star_max 字段(旧版只有下限过滤,新界面也从未持久化过
     // 区间):一次性清成"不过滤",避免升级后被残留的星级下限一直过滤;
@@ -737,18 +900,142 @@ mod tests {
     #[test]
     fn fl_and_kiai_flash_default_off() {
         let d = Settings::default();
-        assert!(!d.flashlight, "FL 视觉开关默认关");
+        assert!(!d.visual_mods.flashlight, "FL 视觉开关默认关");
         assert!(!d.kiai_flash, "Legacy Kiai 节拍闪烁刻意默认关");
         let legacy = serde_json::from_str::<Settings>(
             "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
         )
         .unwrap();
-        assert!(!legacy.flashlight, "缺字段 FL 应回落默认关");
+        assert!(!legacy.visual_mods.flashlight, "缺字段 FL 应回落默认关");
         assert!(!legacy.kiai_flash, "缺字段 kiai_flash 应回落默认关");
         assert!(d.show_kiai_bar, "进度条 Kiai 段落标记默认开");
         assert!(legacy.show_kiai_bar, "缺字段 show_kiai_bar 应回落默认开");
         assert!(!d.start_from_preview, "从预览点起播默认关");
         assert!(!legacy.start_from_preview, "缺字段 start_from_preview 应回落默认关");
+    }
+
+    #[test]
+    fn visual_mods_toggle_and_conflict_rules() {
+        let vm = VisualMods::default();
+        let vm = vm.toggle(VisualModKind::Hidden);
+        assert!(vm.hidden && !vm.traceable);
+
+        // HD ↔ TC 互斥：开 TC 自动关 HD
+        let vm = vm.toggle(VisualModKind::Traceable);
+        assert!(!vm.hidden && vm.traceable);
+
+        // 反之开 HD 自动关 TC
+        let vm = vm.toggle(VisualModKind::Hidden);
+        assert!(vm.hidden && !vm.traceable);
+
+        // FL ↔ BL 互斥：开 BL 自动关 FL
+        let vm = vm.toggle(VisualModKind::Flashlight);
+        assert!(vm.hidden && vm.flashlight && !vm.blinds);
+        let vm = vm.toggle(VisualModKind::Blinds);
+        assert!(vm.hidden && !vm.flashlight && vm.blinds);
+        let vm = vm.toggle(VisualModKind::Flashlight);
+        assert!(vm.hidden && vm.flashlight && !vm.blinds);
+
+        // NS 与其他视觉 mod 均可共存
+        let vm = vm.toggle(VisualModKind::NoScope);
+        assert!(vm.hidden && vm.flashlight && vm.no_scope);
+
+        // 再次点击关闭
+        let vm = vm.toggle(VisualModKind::NoScope);
+        assert!(!vm.no_scope && vm.hidden && vm.flashlight);
+    }
+
+    #[test]
+    fn visual_mods_resolve_with_track_overrides_conflicts() {
+        // 强制 TC 覆盖曲目自带 HD
+        let forced_tc = VisualMods { traceable: true, ..Default::default() };
+        let eff = forced_tc.resolve_with_track(VisualMods::MOD_HD);
+        assert!(eff.traceable && !eff.hidden);
+
+        // 取消强制 TC 后，曲目自带 HD 恢复生效
+        let eff = VisualMods::default().resolve_with_track(VisualMods::MOD_HD);
+        assert!(eff.hidden && !eff.traceable);
+
+        // 强制 BL 覆盖曲目自带 FL
+        let forced_bl = VisualMods { blinds: true, ..Default::default() };
+        let eff = forced_bl.resolve_with_track(VisualMods::MOD_FL);
+        assert!(eff.blinds && !eff.flashlight);
+
+        // 取消强制 BL 后，曲目自带 FL 恢复生效
+        let eff = VisualMods::default().resolve_with_track(VisualMods::MOD_FL);
+        assert!(eff.flashlight && !eff.blinds);
+
+        // 非冲突组合共存
+        let forced = VisualMods {
+            traceable: true,
+            no_scope: true,
+            ..Default::default()
+        };
+        let eff = forced.resolve_with_track(VisualMods::MOD_HD | VisualMods::MOD_FL);
+        assert!(!eff.hidden && eff.traceable && eff.flashlight && !eff.blinds && eff.no_scope);
+
+        // 曲目自带 TC / BL / NS 在无全局冲突强制项时生效
+        let eff = VisualMods::default()
+            .resolve_with_track(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS);
+        assert!(!eff.hidden && eff.traceable && !eff.flashlight && eff.blinds && eff.no_scope);
+
+        // 全局强制 HD 覆盖曲目自带 TC；全局强制 FL 覆盖曲目自带 BL
+        let forced_hd_fl = VisualMods {
+            hidden: true,
+            flashlight: true,
+            ..Default::default()
+        };
+        let eff = forced_hd_fl
+            .resolve_with_track(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS);
+        assert!(eff.hidden && !eff.traceable && eff.flashlight && !eff.blinds && eff.no_scope);
+    }
+
+    #[test]
+    fn load_from_sanitizes_conflicting_mods_and_reads_legacy_visual_keys() {
+        let dir = std::env::temp_dir().join(format!("aria-visual-mods-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 兼容旧版顶层 hidden/flashlight 字段
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"hidden\":true,\"flashlight\":true}",
+        )
+        .unwrap();
+        let legacy = load_from(&dir);
+        assert!(legacy.visual_mods.hidden);
+        assert!(legacy.visual_mods.flashlight);
+        assert!(!legacy.visual_mods.traceable);
+        assert!(!legacy.visual_mods.blinds);
+        assert!(!legacy.visual_mods.no_scope);
+
+        // 异常存档中的互斥组合自动规范化
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"hidden\":true,\"traceable\":true,\"flashlight\":true,\"blinds\":true,\"no_scope\":true,\"quick_mods\":850,\"playlist\":[{\"set_id\":\"1\",\"mods\":850}]}",
+        )
+        .unwrap();
+        // 850 = EZ(2) | HR(16) | DT(64) | HT(256) | NC(512)
+        let s = load_from(&dir);
+        assert!(s.visual_mods.hidden && !s.visual_mods.traceable);
+        assert!(s.visual_mods.flashlight && !s.visual_mods.blinds);
+        assert!(s.visual_mods.no_scope);
+        assert_eq!(s.quick_mods, 16 | 512);
+        assert_eq!(s.playlist[0].mods, 16 | 512);
+        assert_eq!(normalize_legacy_mods(64 | 256), 64);
+        assert_eq!(
+            normalize_legacy_mods(VisualMods::MOD_HD | VisualMods::MOD_TC),
+            VisualMods::MOD_HD
+        );
+        assert_eq!(
+            normalize_legacy_mods(VisualMods::MOD_FL | VisualMods::MOD_BL),
+            VisualMods::MOD_FL
+        );
+        assert_eq!(
+            normalize_legacy_mods(VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS),
+            VisualMods::MOD_TC | VisualMods::MOD_BL | VisualMods::MOD_NS
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -825,6 +1112,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.render_mode, "always", "缺字段应回落 always");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn render_mode_linux_excludes_cover_modes() {
+        let dir = std::env::temp_dir().join(format!("aria-render-mode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for mode in ["autopause", "fs_pause", "fs_sleep"] {
+            std::fs::write(
+                dir.join("settings.json"),
+                format!(
+                    "{{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"render_mode\":\"{mode}\"}}"
+                ),
+            )
+            .unwrap();
+            assert_eq!(load_from(&dir).render_mode, "always");
+        }
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"render_mode\":\"off\"}",
+        )
+        .unwrap();
+        assert_eq!(load_from(&dir).render_mode, "off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_hwaccel_defaults_auto_and_compat() {
+        assert_eq!(Settings::default().video_hwaccel, "auto");
+        let legacy = serde_json::from_str::<Settings>(
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false}",
+        )
+        .unwrap();
+        assert_eq!(legacy.video_hwaccel, "auto");
+
+        for mode in ["off", "vaapi"] {
+            let mut s = Settings::default();
+            s.video_hwaccel = mode.into();
+            let json = serde_json::to_string(&s).unwrap();
+            let reread: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(reread.video_hwaccel, mode);
+        }
+
+        let dir = std::env::temp_dir().join(format!("aria-hwaccel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"path\":null,\"diff\":null,\"fail\":false,\"speed\":1.0,\"autostart\":false,\"gameplay_hidden\":false,\"video_hwaccel\":\"bogus\"}",
+        )
+        .unwrap();
+        let loaded = load_from(&dir);
+        assert_eq!(loaded.video_hwaccel, "auto");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 星级过滤默认不过滤;旧存档残留的下限一次性清掉;用户设置区间能记住。

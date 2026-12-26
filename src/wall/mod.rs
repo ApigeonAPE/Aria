@@ -12,13 +12,14 @@
 use crate::audio::AudioOut;
 use crate::ipc::{Command, Event, PpGame, VFile};
 use crate::loader::{Library, LoadedWall};
+use crate::settings::VisualMods;
 // 平台层:Windows → `aria::win`(WorkerW 挂接);Linux → `aria::wayland`
 // (显示器枚举 + 共享内存/KDE 相关)。两者都由 `main.rs` 以 `win` 名字
 // 重导出,`wall` 子进程也走同一个入口。
 use crate::win;
 use osu_replay_render::draw::{Atlas, DrawList};
 use osu_replay_render::scene::{Assets, SceneState};
-use osu_replay_render::storyboard::{self, Assets as SbAssets, ParsedStoryboard, StoryboardLayer};
+use osu_replay_render::storyboard::{self, Assets as SbAssets, ParsedStoryboard, StoryboardLayer, VideoHwaccel};
 use osu_replay_render::surface::SurfaceRenderer;
 use osu_replay_render::{build_atlas_with_fonts, game, skin, CLEAR, FontOverrides, Fonts, StoryboardSlots};
 use std::collections::HashMap;
@@ -368,7 +369,7 @@ impl DuplicateSurfaceRenderer {
                     present_mode: wgpu::PresentMode::Fifo,
                     alpha_mode: self.alpha_mode,
                     view_formats: vec![],
-                    desired_maximum_frame_latency: 1,
+                    desired_maximum_frame_latency: 2,
                 },
             );
         }
@@ -379,25 +380,29 @@ impl DuplicateSurfaceRenderer {
         if w == 0 || h == 0 {
             return false;
         }
-        let Some(surface) = &self.surface else {
-            return false;
+        let frame = {
+            let Some(surface) = &self.surface else {
+                return false;
+            };
+            match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    self.surface_size = (0, 0);
+                    self.resize(w, h);
+                    self.surface.as_ref().and_then(|s| match s.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(frame)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                        _ => None,
+                    })
+                }
+                wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded
+                | wgpu::CurrentSurfaceTexture::Validation => None,
+            }
         };
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                drop(frame);
-                self.surface_size = (0, 0);
-                self.resize(w, h);
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface_size = (0, 0);
-                self.resize(w, h);
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return false,
+        let Some(frame) = frame else {
+            return false;
         };
         if let Some(index) = self.inflight.take() {
             let _ = self.device.poll(wgpu::PollType::Wait {
@@ -650,12 +655,22 @@ enum RenderMode {
 
 impl RenderMode {
     fn parse(s: &str) -> RenderMode {
-        match s {
-            "always" => RenderMode::Always,
-            "fs_pause" => RenderMode::FsPause,
-            "fs_sleep" => RenderMode::FsSleep,
-            "off" => RenderMode::Off,
-            _ => RenderMode::AutoPause,
+        #[cfg(windows)]
+        {
+            match s {
+                "always" => RenderMode::Always,
+                "fs_pause" => RenderMode::FsPause,
+                "fs_sleep" => RenderMode::FsSleep,
+                "off" => RenderMode::Off,
+                _ => RenderMode::AutoPause,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match s {
+                "off" => RenderMode::Off,
+                _ => RenderMode::Always,
+            }
         }
     }
     /// 播放器模式(恒不渲染)。
@@ -949,11 +964,9 @@ fn spawn_stdin_reader(
 /// ---- osu! legacy mod 位(壁纸可选子集;数值 = stable 官方位,
 /// 与前端 main.js 的 MOD_BITS 一致。HR=1<<4 / EZ=1<<1 仅由渲染端按位
 /// 解释,本文件不单列)----
-const MOD_HD: u32 = 1 << 3;
 const MOD_DT: u32 = 1 << 6;
 const MOD_HT: u32 = 1 << 8;
 const MOD_NC: u32 = 1 << 9;
-const MOD_FL: u32 = 1 << 10;
 
 /// 曲目速率 mod → 游戏倍速(DT/NC 1.5,HT 0.75,无 1.0)。
 fn mods_rate(mods: u32) -> f32 {
@@ -980,10 +993,8 @@ struct LoadParams {
     skin: Option<String>,
     /// 皮肤 combo 颜色强制覆盖谱面 [Colours]。
     force_colours: bool,
-    /// HD(Hidden)视觉,加载期生效。
-    hidden: bool,
-    /// FL(Flashlight)视觉,实时可切。
-    flashlight: bool,
+    /// 全局强制开启的纯视觉 Mods（实时可切；与曲目 mods 合并后写入场景）。
+    visual_mods: VisualMods,
     /// osu! legacy mod 位(HD/HR/EZ/DT/HT/NC/FL;见 [`MOD_*`] 常量)。
     mods: u32,
     /// storyboard / 视频层渲染开关(关 = 不解析不渲染)。
@@ -1451,12 +1462,14 @@ struct WallApp {
     /// storyboard / 视频层渲染开关(当前会话;由 Load 参数带入)。
     sb_enabled: bool,
     video_enabled: bool,
+    /// storyboard 视频解码硬件加速方式。
+    video_hwaccel: VideoHwaccel,
     /// BGM 淡入淡出(只作用于 BGM;换曲淡出旧曲、起播/重挂淡入)。
     fade_audio: bool,
-    /// HD(Hidden)视觉(实时;场景渲染旗标)= 用户开关 | 曲目 HD mod。
-    hd_on: bool,
-    /// FL(Flashlight)视觉(实时;场景渲染旗标)= 用户开关 | 曲目 FL mod。
-    fl_on: bool,
+    /// 全局强制开启的纯视觉 Mods（HD / TC / FL / BL / NS）。
+    forced_visual: VisualMods,
+    /// 当前曲目携带的 osu! legacy mod 位（与 `forced_visual` 合并得出实际视觉效果）。
+    track_mods: u32,
     /// 超分模式(off / fsr / anime4k):视频实时热切,BG 下次载入。
     upscale: osu_replay_render::UpscaleMode,
     /// 目标显示器 bounds 兜底(None = 主屏;Some = 调用方显式矩形)。
@@ -1465,10 +1478,6 @@ struct WallApp {
     monitor_device: Option<String>,
     /// Anime4K 质量档(s/m/l/vl/ul)。
     upscale_quality: String,
-    /// 曲目自带 HD mod 位(加载期;与用户 HD 开关取或得到 hd_on)。
-    track_hd: bool,
-    /// 曲目自带 FL mod 位(加载期;与用户 FL 开关取或得到 fl_on)。
-    track_fl: bool,
     /// 用户倍速(播放条变速按钮;实际速度 = track_rate × user_speed)。
     user_speed: f32,
     /// 曲目速率 mod(DT/NC=1.5,HT=0.75,无=1.0)。
@@ -1506,6 +1515,7 @@ struct WallApp {
     /// 视频层解码与视频探测 / BGM 时长用,下次载入生效。
     ffmpeg_bin: Option<PathBuf>,
     ffprobe_bin: Option<PathBuf>,
+    torus_dir: Option<String>,
     font_overrides: Option<FontOverrides>,
     /// 最近一次遮挡检测结果(含迟滞确认时间)。
     covered: bool,
@@ -1674,15 +1684,14 @@ impl WallApp {
             bg_opacity: 0.3,
             sb_enabled: true,
             video_enabled: true,
+            video_hwaccel: VideoHwaccel::Auto,
             fade_audio: true,
-            hd_on: false,
-            fl_on: false,
+            forced_visual: VisualMods::default(),
+            track_mods: 0,
             upscale: osu_replay_render::UpscaleMode::Off,
             monitor: None,
             monitor_device: None,
             upscale_quality: "m".into(),
-            track_hd: false,
-            track_fl: false,
             user_speed: 1.0,
             track_rate: 1.0,
             pitch_preserve: true,
@@ -1694,10 +1703,14 @@ impl WallApp {
             track_duration_ms: 0.0,
             audio_offset_ms: 0.0,
             dur_cache: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(windows)]
             render_mode: RenderMode::AutoPause,
+            #[cfg(not(windows))]
+            render_mode: RenderMode::Always,
             fs_paused: false,
             ffmpeg_bin: None,
             ffprobe_bin: None,
+            torus_dir: None,
             font_overrides: None,
             covered: false,
             covered_at: Instant::now(),
@@ -2150,8 +2163,8 @@ impl WallApp {
                     self.gameplay_hidden,
                     self.bg_opacity,
                     self.video_enabled,
-                    self.hd_on_for(p.hidden, p.mods),
-                    self.fl_on_for(p.flashlight, p.mods),
+                    self.video_hwaccel,
+                    p.visual_mods.resolve_with_track(p.mods),
                     self.ffmpeg_bin.as_deref(),
                     self.upscale,
                     effective_start,
@@ -2207,10 +2220,8 @@ impl WallApp {
         self.beatmap_hitsounds = p.beatmap_hitsounds;
         self.sb_enabled = p.storyboard;
         self.video_enabled = p.video;
-        self.track_hd = p.mods & MOD_HD != 0;
-        self.hd_on = p.hidden || self.track_hd;
-        self.track_fl = p.mods & MOD_FL != 0;
-        self.fl_on = p.flashlight || self.track_fl;
+        self.forced_visual = p.visual_mods.normalize();
+        self.track_mods = p.mods;
         self.track_rate = mods_rate(p.mods);
         self.pitch_preserve = p.mods & MOD_NC == 0;
         self.track_duration_ms = track_duration_ms;
@@ -2290,12 +2301,15 @@ impl WallApp {
         }
     }
 
-    fn hd_on_for(&self, hidden: bool, mods: u32) -> bool {
-        hidden || (mods & MOD_HD != 0)
+    fn effective_visual_mods(&self) -> VisualMods {
+        self.forced_visual.resolve_with_track(self.track_mods)
     }
 
-    fn fl_on_for(&self, flashlight: bool, mods: u32) -> bool {
-        flashlight || (mods & MOD_FL != 0)
+    fn apply_visual_mods_to_scene(&mut self) {
+        let vm = self.effective_visual_mods();
+        if let Some(scene) = &mut self.scene {
+            apply_visual_mods(scene, vm);
+        }
     }
 
     /// 曲终(BGM 流已终结)后的 seek 重建:按当前会话形态重启流式声 ——
@@ -2748,10 +2762,11 @@ impl WallApp {
             self.bg_opacity,
             self.sb_enabled,
             self.video_enabled,
-            self.hd_on,
-            self.fl_on,
+            self.video_hwaccel,
+            self.effective_visual_mods(),
             self.ffmpeg_bin.as_deref(),
             self.ffprobe_bin.as_deref(),
+            self.font_overrides.as_ref(),
             self.upscale,
             start_ms,
             existing_surf,
@@ -2927,7 +2942,7 @@ impl WallApp {
             }
         }
         #[cfg(target_os = "linux")]
-        if self.is_kde_output() {
+        if self.is_kde_output() && self.surf.is_some() {
             let target_bounds = self.resolved_monitor_bounds();
             let host = win::host_of(target_bounds);
             self.refresh_hz = win::refresh_hz(target_bounds).max(1);
@@ -3524,6 +3539,84 @@ impl WallApp {
         }
     }
 
+    /// 字体目录热切换:重打包图集并热换纹理(保留当前背景与超分状态)。
+    fn hot_swap_fonts(&mut self) {
+        if self.surf.is_none() || self.skin.is_none() {
+            return;
+        }
+        let max_dim = self.atlas_limit();
+        let sb_replaces = self.scene.as_ref().is_some_and(|s| s.sb_replaces_bg);
+        let bg_name = self.game.as_ref().and_then(|g| g.map_background.clone());
+        let want_bg = !sb_replaces && bg_name.is_some();
+        let source = self.source.clone();
+        let upscale = self.upscale;
+        let scene_size = self.scene_size;
+        let (device, queue) = {
+            let surf = self.surf.as_ref().unwrap();
+            (surf.device().clone(), surf.queue().clone())
+        };
+        let bg_image = if want_bg {
+            bg_name
+                .as_deref()
+                .and_then(|name| match source.as_ref() {
+                    Some(MapSource::Path { map_path }) => {
+                        let cand = map_path
+                            .parent()
+                            .map(|d| d.join(name))
+                            .unwrap_or_else(|| PathBuf::from(name));
+                        cand.is_file().then_some(cand)
+                    }
+                    Some(MapSource::Virtual { files, .. }) => files.resolve(name),
+                    None => None,
+                })
+                .and_then(|cand| osu_replay_render::decode_image_file(&cand).ok())
+                .and_then(|img| {
+                    if upscale != osu_replay_render::UpscaleMode::Off {
+                        osu_replay_render::upscale_bg(&device, &queue, Some(img), upscale, scene_size)
+                    } else {
+                        Some(img)
+                    }
+                })
+        } else {
+            None
+        };
+        if want_bg && bg_image.is_none() && self.scene.as_ref().is_some_and(|s| s.has_bg) {
+            log::warn!("字体热切换中止:背景图重新解码失败");
+            return;
+        }
+        let (w, h) = scene_size;
+        let sb_slot = (w.max(1) & !1, h.max(1) & !1);
+        let slots = self.sb_layer.is_some().then(|| StoryboardSlots {
+            width: sb_slot.0,
+            height: sb_slot.1,
+            foreground: self.scene.as_ref().is_some_and(|s| s.storyboard_fg),
+        });
+        let (mut atlas, fonts) = {
+            let skin = self.skin.as_mut().unwrap();
+            build_atlas_with_fonts(
+                bg_image,
+                Some(w as f32 / h.max(1) as f32),
+                None,
+                skin,
+                max_dim,
+                slots,
+                self.font_overrides.as_ref(),
+            )
+        };
+        log::info!(
+            "字体热换({}): 图集重打包 {}x{}",
+            self.torus_dir.as_deref().unwrap_or("Exo 2"),
+            atlas.width,
+            atlas.height
+        );
+        if let Some(surf) = &mut self.surf {
+            surf.set_atlas(&atlas);
+        }
+        atlas.release_cpu_copy();
+        self.atlas = Some(atlas);
+        self.fonts = Some(fonts);
+    }
+
     fn reswap_hitsounds(&mut self) {
         if self.hs_slots.is_empty() {
             return;
@@ -3756,7 +3849,7 @@ impl WallApp {
         self.stall_strikes = 0;
         self.audio_watch = (f64::NEG_INFINITY, None);
         let game_data = self.game.as_ref().unwrap();
-        if self.window.is_some() {
+        if self.window.is_some() || self.surf.is_some() {
             let (w, h) = self.scene_size;
             let mut scene = SceneState::new(game_data, w, h);
             self.hud_options().apply_to(&mut scene);
@@ -3770,8 +3863,7 @@ impl WallApp {
             scene.show_cursor_trail = self.cursor_trail;
             scene.show_cursor_ripples = self.cursor_ripples;
             scene.gameplay_hidden = self.gameplay_hidden;
-            scene.hidden = self.hd_on;
-            scene.flashlight = self.fl_on;
+            apply_visual_mods(&mut scene, self.effective_visual_mods());
             if let Some(prev) = self.scene.as_ref() {
                 scene.bg_opacity = prev.bg_opacity;
                 scene.has_bg = prev.has_bg;
@@ -3854,7 +3946,7 @@ impl WallApp {
             return; // 加载期已算(PP 开启时加载)或已补算过
         }
         let seq = self.load_seq;
-        let (mods, hidden) = (load.mods, load.hidden);
+        let (mods, hidden) = (load.mods, load.visual_mods.resolve_with_track(load.mods).hidden);
         let source = source.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -4121,15 +4213,21 @@ fn run_load_worker(
     }
 
     log::info!("[load] 解析谱面: {}", basename_of(&p.path));
+    let eff_visual = p.visual_mods.resolve_with_track(p.mods);
+    let hidden = eff_visual.hidden;
     let mut game_data = match &source {
         MapSource::Path { map_path } => {
-            game::load_autoplay(&map_path.to_string_lossy(), p.mods, p.hidden, pp_display)
+            game::load_autoplay(&map_path.to_string_lossy(), p.mods, hidden, pp_display)
         }
         MapSource::Virtual { text, .. } => {
-            game::load_autoplay_content(text, p.mods, p.hidden, pp_display)
+            game::load_autoplay_content(text, p.mods, hidden, pp_display)
         }
     }
     .map_err(|e| format!("解析谱面失败: {e}"))?;
+    game_data.traceable = eff_visual.traceable;
+    game_data.lazer_mods.traceable = eff_visual.traceable;
+    game_data.lazer_mods.blinds = eff_visual.blinds;
+    game_data.lazer_mods.no_scope = eff_visual.no_scope;
     if cancelled() {
         return Ok(None);
     }
@@ -4471,6 +4569,15 @@ fn prep_render_cpu(
     }))
 }
 
+fn apply_visual_mods(scene: &mut SceneState, vm: VisualMods) {
+    let vm = vm.normalize();
+    scene.hidden = vm.hidden;
+    scene.traceable = vm.traceable;
+    scene.flashlight = vm.flashlight;
+    scene.blinds = vm.blinds;
+    scene.no_scope = vm.no_scope;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_render_gpu(
     cpu: RenderCpuPrep,
@@ -4491,8 +4598,8 @@ fn finalize_render_gpu(
     gameplay_hidden: bool,
     bg_opacity: f32,
     video: bool,
-    hd_on: bool,
-    fl_on: bool,
+    video_hwaccel: VideoHwaccel,
+    visual_mods: VisualMods,
     ffmpeg_bin: Option<&std::path::Path>,
     upscale: osu_replay_render::UpscaleMode,
     start_ms: f32,
@@ -4541,6 +4648,8 @@ fn finalize_render_gpu(
             l.arm_triggers(&storyboard::gameplay_trigger_events(game));
             l.set_video_bins(ffmpeg_bin);
             l.set_video_enabled(video);
+            l.set_video_hwaccel(video_hwaccel);
+            l.set_video_upscale(upscale, sb_slot);
             if l.prewarm_video_cancellable(
                 start_ms as f64,
                 Instant::now() + Duration::from_secs(2),
@@ -4548,7 +4657,6 @@ fn finalize_render_gpu(
             ) {
                 return Ok(GpuFinalize::Cancelled(Some(surf)));
             }
-            l.set_video_upscale(upscale, sb_slot);
             l.set_dim(bg_opacity.clamp(0.0, 1.0));
             let t0 = Instant::now();
             let n = l.prefetch_textures_cancellable(
@@ -4579,8 +4687,7 @@ fn finalize_render_gpu(
     scene.show_cursor_trail = cursor_trail;
     scene.show_cursor_ripples = cursor_ripples;
     scene.gameplay_hidden = gameplay_hidden;
-    scene.hidden = hd_on;
-    scene.flashlight = fl_on;
+    apply_visual_mods(&mut scene, visual_mods);
     let _ = &skin;
     scene.bg_opacity = if has_bg { Some(bg_opacity.clamp(0.0, 1.0)) } else { None };
     scene.storyboard = if sb_active { Some(bg_opacity.clamp(0.0, 1.0)) } else { None };
@@ -4621,10 +4728,11 @@ fn prep_render_session(
     bg_opacity: f32,
     storyboard: bool,
     video: bool,
-    hd_on: bool,
-    fl_on: bool,
+    video_hwaccel: VideoHwaccel,
+    visual_mods: VisualMods,
     ffmpeg_bin: Option<&std::path::Path>,
     ffprobe_bin: Option<&std::path::Path>,
+    font_overrides: Option<&FontOverrides>,
     upscale: osu_replay_render::UpscaleMode,
     start_ms: f32,
     existing_surf: Option<Sink>,
@@ -4645,7 +4753,7 @@ fn prep_render_session(
         scene_wh,
         storyboard,
         ffprobe_bin,
-        None,
+        font_overrides,
         atlas_max_dim,
         &|| false,
     )?
@@ -4670,8 +4778,8 @@ fn prep_render_session(
         gameplay_hidden,
         bg_opacity,
         video,
-        hd_on,
-        fl_on,
+        video_hwaccel,
+        visual_mods,
         ffmpeg_bin,
         upscale,
         start_ms,
@@ -4708,7 +4816,7 @@ impl WallApp {
                 }
                 Err(e) => self.out.send(&Event::Error { message: format!("{e:#}") }),
             },
-            Command::Load { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
+            Command::Load { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, traceable, flashlight, blinds, no_scope, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality, monitor, monitor_device, .. } => {
                 self.upscale_quality = upscale_quality.clone();
                 self.upscale = osu_replay_render::UpscaleMode::parse(&upscale);
                 self.monitor_device = monitor_device.filter(|s| !s.trim().is_empty());
@@ -4716,9 +4824,17 @@ impl WallApp {
                     [x, y, w, h] if *w > 0 && *h > 0 => Some((*x, *y, *w as u32, *h as u32)),
                     _ => None,
                 });
+                let visual_mods = VisualMods {
+                    hidden,
+                    traceable,
+                    flashlight,
+                    blinds,
+                    no_scope,
+                }
+                .normalize();
                 self.apply_load(
                     event_loop,
-                    LoadParams { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, hidden, flashlight, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
+                    LoadParams { path, diff, speed, start, start_from_preview, loop_playback, manifest, skin, force_colours, visual_mods, mods, storyboard, video, beatmap_hitsounds, upscale, upscale_quality },
                     false,
                 );
             }
@@ -4731,6 +4847,7 @@ impl WallApp {
                 // 未播完:从当前进度续;已播完(曲终未循环):按当前预览点设置重开
                 let at_end = self.clock.t >= self.limit();
                 if let Some(mut p) = self.last_load.clone() {
+                    p.visual_mods = self.forced_visual;
                     if !at_end {
                         p.start = self.clock.t;
                         p.start_from_preview = false;
@@ -5054,8 +5171,16 @@ impl WallApp {
                 }
             }
             Command::SetTorusDir { dir } => {
-                self.font_overrides = match dir {
-                    Some(p) if !p.trim().is_empty() => match FontOverrides::from_dir(Path::new(&p)) {
+                let norm = dir.and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                });
+                if norm == self.torus_dir {
+                    return;
+                }
+                self.torus_dir = norm.clone();
+                self.font_overrides = match norm {
+                    Some(p) => match FontOverrides::from_dir(Path::new(&p)) {
                         Ok(f) => {
                             log::info!("已加载自定义 Torus 字体: {} ({})", p, f.summary());
                             Some(f)
@@ -5065,8 +5190,10 @@ impl WallApp {
                             None
                         }
                     },
-                    _ => None,
+                    None => None,
                 };
+                self.hot_swap_fonts();
+                self.clock.note_stall();
             }
             Command::SetWeControl {
                 enabled,
@@ -5144,22 +5271,56 @@ impl WallApp {
                     }
                 }
             }
-            Command::SetHidden { on } => {
-                self.hd_on = on || self.track_hd;
-                if let Some(scene) = &mut self.scene {
-                    scene.hidden = self.hd_on;
+            Command::SetVisualMods { hidden, traceable, flashlight, blinds, no_scope } => {
+                self.forced_visual = VisualMods {
+                    hidden,
+                    traceable,
+                    flashlight,
+                    blinds,
+                    no_scope,
                 }
+                .normalize();
+                if let Some(load) = &mut self.last_load {
+                    load.visual_mods = self.forced_visual;
+                }
+                self.apply_visual_mods_to_scene();
+            }
+            Command::SetHidden { on } => {
+                self.forced_visual.hidden = on;
+                if on {
+                    self.forced_visual.traceable = false;
+                }
+                self.forced_visual = self.forced_visual.normalize();
+                if let Some(load) = &mut self.last_load {
+                    load.visual_mods = self.forced_visual;
+                }
+                self.apply_visual_mods_to_scene();
             }
             Command::SetFlashlight { on } => {
-                self.fl_on = on || self.track_fl;
-                if let Some(scene) = &mut self.scene {
-                    scene.flashlight = self.fl_on;
+                self.forced_visual.flashlight = on;
+                if on {
+                    self.forced_visual.blinds = false;
                 }
+                self.forced_visual = self.forced_visual.normalize();
+                if let Some(load) = &mut self.last_load {
+                    load.visual_mods = self.forced_visual;
+                }
+                self.apply_visual_mods_to_scene();
             }
             Command::SetVideo { on } => {
                 self.video_enabled = on;
                 if let Some(sb) = &mut self.sb_layer {
                     sb.set_video_enabled(on);
+                }
+            }
+            Command::SetVideoHwaccel { mode } => {
+                let hw = VideoHwaccel::parse(&mode).unwrap_or(VideoHwaccel::Auto);
+                if hw != self.video_hwaccel {
+                    self.video_hwaccel = hw;
+                    if let Some(sb) = &mut self.sb_layer {
+                        sb.set_video_hwaccel(hw);
+                        sb.reset_video();
+                    }
                 }
             }
             Command::SetUpscale { mode, quality } => {
@@ -5215,7 +5376,7 @@ impl WallApp {
                 if self.preview_size.is_none() && on != self.debug_window {
                     self.debug_window = on;
                     log::info!("[window] 调试窗口模式: {on},重建窗口");
-                    if self.window.is_some() || self.is_headless_output() {
+                    if self.window.is_some() || self.surf.is_some() {
                         // 拆会话 + 销毁窗口,立即按新形态重走加载(挂桌面
                         // 或开调试窗口)。Destroyed 事件随后到达:两个方向
                         // 都不会重复 Reload —— 开启方向 helper 为真直接跳过;
@@ -5602,7 +5763,10 @@ mod hits_cache_tests {
             skin: None,
             force_colours: false,
             hidden: false,
+            traceable: false,
             flashlight: false,
+            blinds: false,
+            no_scope: false,
             mods: 0,
             storyboard: true,
             video: true,
